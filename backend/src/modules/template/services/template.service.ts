@@ -4,61 +4,72 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
 import { nanoid } from 'nanoid';
+import { FirebaseService } from 'src/modules/firebase/firebase.service';
 import {
   CloudinaryService,
   PreviewUpload,
 } from 'src/modules/media/cloudinary.service';
-import { Subscription } from 'src/modules/subscription/schemas/subscriptions.schema';
 import {
   CreateTemplateDto,
   TemplateListQueryDto,
   UpdateTemplateDto,
 } from '../dto/template.dto';
-import { Template, TemplateAccess } from '../schemas/template.schema';
+import { TemplateAccess } from '../template.constants';
 
+const COLLECTION = 'webTemplates';
+const SLUG_INDEX = 'webTemplateSlugIndex';
+const SUBSCRIPTION_COLLECTION = 'webSubscriptions';
+const SCAN_LIMIT = 5000;
 const SORT_FIELDS = new Set(['sortOrder', 'name', 'createdAt', 'updatedAt']);
 
 @Injectable()
 export class TemplateService {
   constructor(
-    @InjectModel(Template.name) private readonly templateModel: Model<Template>,
-    @InjectModel(Subscription.name)
-    private readonly subscriptionModel: Model<Subscription>,
+    private readonly firebaseService: FirebaseService,
     private readonly cloudinaryService: CloudinaryService,
   ) {}
 
   async create(payload: CreateTemplateDto, actorUid: string) {
     const slug = this.normalizeSlug(payload.slug || payload.name);
-    await this.assertSlugAvailable(slug);
     const packageUids = this.uniqueStrings(payload.packageUids);
     await this.assertPackagesExist(packageUids, false);
-    const created = await this.templateModel.create({
+    const uid = `tpl_${nanoid(14)}`;
+    const now = new Date();
+    const data = {
       ...payload,
-      uid: `tpl_${nanoid(14)}`,
+      uid,
       slug,
       packageUids,
       access: payload.access || TemplateAccess.FREE,
       version: payload.version || 1,
-      sortOrder: payload.sortOrder || 0,
+      sortOrder: payload.sortOrder ?? 0,
       published: false,
       active: true,
       createdBy: actorUid,
       updatedBy: actorUid,
       deletedAt: null,
       deletedBy: null,
+      previewUrl: null,
+      previewPublicId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const firestore = this.firebaseService.getFirestore();
+    const templateRef = firestore.collection(COLLECTION).doc(uid);
+    const slugRef = firestore.collection(SLUG_INDEX).doc(slug);
+    await firestore.runTransaction(async (transaction) => {
+      const existing = await transaction.get(slugRef);
+      if (existing.exists)
+        throw new ConflictException('template slug already exists');
+      transaction.create(slugRef, { uid });
+      transaction.create(templateRef, data);
     });
-    return created;
+    return data;
   }
 
   async listPublic(query: TemplateListQueryDto) {
-    return this.list(query, {
-      active: true,
-      published: true,
-      deletedAt: null,
-    });
+    return this.list(query, { active: true, published: true, deletedAt: null });
   }
 
   async listAdmin(query: TemplateListQueryDto) {
@@ -67,16 +78,21 @@ export class TemplateService {
     if (query.active !== undefined) filter.active = query.active;
     if (query.published !== undefined) filter.published = query.published;
     if (query.access) filter.access = query.access;
-    if (query.packageUid) filter.packageUids = query.packageUid;
+    if (query.packageUid) filter.packageUid = query.packageUid;
     return this.list(query, filter);
   }
 
   async findPublicByUid(uid: string) {
-    const template = await this.templateModel
-      .findOne({ uid, active: true, published: true, deletedAt: null })
-      .lean();
-    if (!template) throw new NotFoundException('template not found');
-    return template;
+    const template = await this.getByUid(uid);
+    if (
+      !template ||
+      !template.active ||
+      !template.published ||
+      template.deletedAt != null
+    ) {
+      throw new NotFoundException('template not found');
+    }
+    return this.serialize(template);
   }
 
   async findPublicBySlug(slug: string) {
@@ -84,41 +100,63 @@ export class TemplateService {
   }
 
   async findAdmin(uid: string) {
-    const template = await this.templateModel.findOne({ uid }).lean();
+    const template = await this.getByUid(uid);
     if (!template) throw new NotFoundException('template not found');
-    return template;
+    return this.serialize(template);
   }
 
   async update(uid: string, payload: UpdateTemplateDto, actorUid: string) {
-    const current = await this.templateModel.findOne({ uid });
-    if (!current) throw new NotFoundException('template not found');
-    if (
-      current.published &&
-      payload.slug &&
-      this.normalizeSlug(payload.slug) !== current.slug
-    ) {
-      throw new BadRequestException('published template slugs cannot change');
-    }
+    const firestore = this.firebaseService.getFirestore();
+    const templateRef = firestore.collection(COLLECTION).doc(uid);
+    const currentSnapshot = await templateRef.get();
+    if (!currentSnapshot.exists)
+      throw new NotFoundException('template not found');
+    const current = currentSnapshot.data();
     const nextSlug = payload.slug
       ? this.normalizeSlug(payload.slug)
       : current.slug;
-    if (nextSlug !== current.slug)
-      await this.assertSlugAvailable(nextSlug, uid);
+    if (current.published && payload.slug && nextSlug !== current.slug) {
+      throw new BadRequestException('published template slugs cannot change');
+    }
     const packageUids = payload.packageUids
       ? this.uniqueStrings(payload.packageUids)
-      : current.packageUids;
+      : current.packageUids || [];
     await this.assertPackagesExist(packageUids, false);
-    Object.assign(current, {
-      ...payload,
-      slug: nextSlug,
-      packageUids,
-      updatedBy: actorUid,
+
+    const now = new Date();
+    let result: Record<string, any> | undefined;
+    await firestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(templateRef);
+      if (!snapshot.exists) throw new NotFoundException('template not found');
+      const latest = snapshot.data();
+      if (latest.published && payload.slug && nextSlug !== latest.slug) {
+        throw new BadRequestException('published template slugs cannot change');
+      }
+      if (nextSlug !== latest.slug) {
+        const nextSlugRef = firestore.collection(SLUG_INDEX).doc(nextSlug);
+        const existing = await transaction.get(nextSlugRef);
+        if (existing.exists && existing.data()?.uid !== uid) {
+          throw new ConflictException('template slug already exists');
+        }
+        transaction.set(nextSlugRef, { uid });
+        if (latest.slug)
+          transaction.delete(firestore.collection(SLUG_INDEX).doc(latest.slug));
+      }
+      result = {
+        ...latest,
+        ...payload,
+        slug: nextSlug,
+        packageUids,
+        updatedBy: actorUid,
+        updatedAt: now,
+      };
+      transaction.set(templateRef, result);
     });
-    return current.save();
+    return this.serialize(result);
   }
 
   async publish(uid: string, actorUid: string) {
-    const template = await this.templateModel.findOne({ uid });
+    const template = await this.getByUid(uid);
     if (!template) throw new NotFoundException('template not found');
     if (!template.config)
       throw new BadRequestException('template configuration is required');
@@ -126,15 +164,15 @@ export class TemplateService {
       throw new BadRequestException(
         'template preview is required before publishing',
       );
-    if (template.access === TemplateAccess.PAID) {
-      await this.assertPackagesExist(template.packageUids, true);
-    }
-    template.published = true;
-    template.active = true;
-    template.updatedBy = actorUid;
-    template.deletedAt = null;
-    template.deletedBy = null;
-    return template.save();
+    if (template.access === TemplateAccess.PAID)
+      await this.assertPackagesExist(template.packageUids || [], true);
+    return this.updateLifecycle(uid, {
+      published: true,
+      active: true,
+      updatedBy: actorUid,
+      deletedAt: null,
+      deletedBy: null,
+    });
   }
 
   async disable(uid: string, actorUid: string) {
@@ -161,8 +199,13 @@ export class TemplateService {
   }
 
   async uploadPreview(uid: string, file: PreviewUpload) {
-    const template = await this.templateModel.findOne({ uid });
-    if (!template) throw new NotFoundException('template not found');
+    const ref = this.firebaseService
+      .getFirestore()
+      .collection(COLLECTION)
+      .doc(uid);
+    const snapshot = await ref.get();
+    if (!snapshot.exists) throw new NotFoundException('template not found');
+    const template = snapshot.data();
     const previousPublicId = template.previewPublicId;
     const uploaded = await this.cloudinaryService.uploadPreview(
       file,
@@ -170,13 +213,17 @@ export class TemplateService {
       template.version,
     );
     try {
-      template.previewUrl = uploaded.secureUrl;
-      template.previewPublicId = uploaded.publicId;
-      const saved = await template.save();
+      const saved = {
+        ...template,
+        previewUrl: uploaded.secureUrl,
+        previewPublicId: uploaded.publicId,
+        updatedAt: new Date(),
+      };
+      await ref.set(saved);
       if (previousPublicId && previousPublicId !== uploaded.publicId) {
         await this.cloudinaryService.deletePreview(previousPublicId);
       }
-      return saved;
+      return this.serialize(saved);
     } catch (error) {
       await this.cloudinaryService
         .deletePreview(uploaded.publicId)
@@ -186,59 +233,101 @@ export class TemplateService {
   }
 
   private async findPublicByUidOrSlug(value: string) {
-    const template = await this.templateModel
-      .findOne({
-        $or: [{ uid: value }, { slug: value }],
-        active: true,
-        published: true,
-        deletedAt: null,
-      })
-      .lean();
-    if (!template) throw new NotFoundException('template not found');
-    return template;
+    const byUid = await this.getByUid(value);
+    if (byUid && byUid.active && byUid.published && byUid.deletedAt == null) {
+      return this.serialize(byUid);
+    }
+    const slugSnapshot = await this.firebaseService
+      .getFirestore()
+      .collection(SLUG_INDEX)
+      .doc(value)
+      .get();
+    const uid = slugSnapshot.exists ? slugSnapshot.data()?.uid : undefined;
+    if (uid) {
+      const bySlug = await this.getByUid(uid);
+      if (
+        bySlug &&
+        bySlug.active &&
+        bySlug.published &&
+        bySlug.deletedAt == null
+      ) {
+        return this.serialize(bySlug);
+      }
+    }
+    throw new NotFoundException('template not found');
   }
 
   private async list(
     query: TemplateListQueryDto,
     baseFilter: Record<string, unknown>,
   ) {
-    const filter: Record<string, unknown> = { ...baseFilter };
-    if (query.search) {
-      const escaped = query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      filter.$or = [
-        { name: { $regex: escaped, $options: 'i' } },
-        { slug: { $regex: escaped, $options: 'i' } },
-      ];
-    }
-    if (query.access) filter.access = query.access;
+    const snapshot = await this.firebaseService
+      .getFirestore()
+      .collection(COLLECTION)
+      .limit(SCAN_LIMIT + 1)
+      .get();
+    const truncated = snapshot.size > SCAN_LIMIT;
+    const filtered = snapshot.docs
+      .slice(0, SCAN_LIMIT)
+      .map((doc) => doc.data())
+      .filter((item) => {
+        for (const [key, expected] of Object.entries(baseFilter)) {
+          if (key === 'deletedAt' && expected === null) {
+            if (item.deletedAt != null) return false;
+          } else if (item[key] !== expected) {
+            return false;
+          }
+        }
+        if (query.access && item.access !== query.access) return false;
+        if (
+          query.packageUid &&
+          !(item.packageUids || []).includes(query.packageUid)
+        )
+          return false;
+        if (query.search) {
+          const search = query.search.toLocaleLowerCase();
+          if (
+            !String(item.name || '')
+              .toLocaleLowerCase()
+              .includes(search) &&
+            !String(item.slug || '')
+              .toLocaleLowerCase()
+              .includes(search)
+          )
+            return false;
+        }
+        return true;
+      });
     const sortField = SORT_FIELDS.has(query.sort) ? query.sort : 'sortOrder';
-    const sortDirection = query.order === 'desc' ? -1 : 1;
+    const direction = query.order === 'desc' ? -1 : 1;
+    filtered.sort(
+      (a, b) =>
+        this.compare(a[sortField], b[sortField]) * direction ||
+        String(a.uid).localeCompare(String(b.uid)),
+    );
     const skip = (query.page - 1) * query.perPage;
-    const [data, total] = await Promise.all([
-      this.templateModel
-        .find(filter)
-        .sort({ [sortField]: sortDirection, _id: 1 })
-        .skip(skip)
-        .limit(query.perPage)
-        .lean(),
-      this.templateModel.countDocuments(filter),
-    ]);
-    return { data, total, page: query.page, perPage: query.perPage };
+    return {
+      data: filtered
+        .slice(skip, skip + query.perPage)
+        .map((item) => this.serialize(item)),
+      total: filtered.length,
+      page: query.page,
+      perPage: query.perPage,
+      ...(truncated ? { truncated: true } : {}),
+    };
   }
 
   private async updateLifecycle(uid: string, update: Record<string, unknown>) {
-    const updated = await this.templateModel
-      .findOneAndUpdate({ uid }, update, { new: true })
-      .lean();
-    if (!updated) throw new NotFoundException('template not found');
-    return updated;
-  }
-
-  private async assertSlugAvailable(slug: string, exceptUid?: string) {
-    const existing = await this.templateModel
-      .findOne({ slug, ...(exceptUid ? { uid: { $ne: exceptUid } } : {}) })
-      .lean();
-    if (existing) throw new ConflictException('template slug already exists');
+    const firestore = this.firebaseService.getFirestore();
+    const ref = firestore.collection(COLLECTION).doc(uid);
+    let result: Record<string, any> | undefined;
+    await firestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      if (!snapshot.exists) throw new NotFoundException('template not found');
+      result = { ...snapshot.data(), ...update, updatedAt: new Date() };
+      transaction.set(ref, result);
+    });
+    return this.serialize(result);
   }
 
   private async assertPackagesExist(
@@ -246,17 +335,33 @@ export class TemplateService {
     requireActive: boolean,
   ) {
     if (!packageUids.length) return;
-    const filter: Record<string, unknown> = {
-      uid: { $in: packageUids },
-      deleted_at: null,
-    };
-    if (requireActive) filter.active = true;
-    const count = await this.subscriptionModel.countDocuments(filter);
-    if (count !== packageUids.length) {
+    const firestore = this.firebaseService.getFirestore();
+    const snapshots = await Promise.all(
+      packageUids.map((uid) =>
+        firestore.collection(SUBSCRIPTION_COLLECTION).doc(uid).get(),
+      ),
+    );
+    const available = snapshots.every((snapshot) => {
+      if (!snapshot.exists) return false;
+      const packageData = snapshot.data();
+      return (
+        packageData.deleted_at == null &&
+        (!requireActive || packageData.active === true)
+      );
+    });
+    if (!available)
       throw new BadRequestException(
         'one or more pricing packages are unavailable',
       );
-    }
+  }
+
+  private async getByUid(uid: string) {
+    const snapshot = await this.firebaseService
+      .getFirestore()
+      .collection(COLLECTION)
+      .doc(uid)
+      .get();
+    return snapshot.exists ? snapshot.data() : null;
   }
 
   private uniqueStrings(values: string[] = []) {
@@ -272,5 +377,27 @@ export class TemplateService {
     if (!slug)
       throw new BadRequestException('a valid template slug is required');
     return slug;
+  }
+
+  private serialize<T>(value: T): T {
+    return this.firebaseService.serializeFirestoreData(value) as T;
+  }
+
+  private compare(left: any, right: any) {
+    if (left == null && right == null) return 0;
+    if (left == null) return -1;
+    if (right == null) return 1;
+    const leftValue = this.comparableValue(left);
+    const rightValue = this.comparableValue(right);
+    if (typeof leftValue === 'number' && typeof rightValue === 'number') {
+      return leftValue - rightValue;
+    }
+    return String(leftValue).localeCompare(String(rightValue));
+  }
+
+  private comparableValue(value: any) {
+    if (value instanceof Date) return value.getTime();
+    if (typeof value?.toDate === 'function') return value.toDate().getTime();
+    return value;
   }
 }

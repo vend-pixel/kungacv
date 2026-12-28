@@ -1,10 +1,9 @@
 import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
-import { InjectConnection } from '@nestjs/mongoose';
-import { Connection, ConnectionStates } from 'mongoose';
+import { FirebaseService } from './modules/firebase/firebase.service';
 
 @Controller('health')
 export class HealthController {
-  constructor(@InjectConnection() private readonly connection: Connection) {}
+  constructor(private readonly firebaseService: FirebaseService) {}
 
   @Get()
   check() {
@@ -21,12 +20,14 @@ export class HealthController {
   }
 
   @Get('ready')
-  ready() {
-    if (this.connection.readyState !== ConnectionStates.connected) {
+  async ready() {
+    try {
+      await this.firebaseService.getFirestore().listCollections();
+    } catch {
       throw new ServiceUnavailableException({
         status: 'unavailable',
         service: 'kungacv-api',
-        dependency: 'mongodb',
+        dependency: 'firestore',
       });
     }
 

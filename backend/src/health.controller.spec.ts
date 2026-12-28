@@ -1,10 +1,21 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import { ConnectionStates } from 'mongoose';
+import { FirebaseService } from './modules/firebase/firebase.service';
 import { HealthController } from './health.controller';
 
 describe('HealthController', () => {
-  const connection = { readyState: ConnectionStates.connected } as any;
-  const controller = new HealthController(connection);
+  const firebaseService = {
+    getFirestore: jest.fn(() => ({
+      listCollections: jest.fn().mockResolvedValue([]),
+    })),
+  } as unknown as FirebaseService;
+  const controller = new HealthController(firebaseService);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (firebaseService.getFirestore as jest.Mock).mockReturnValue({
+      listCollections: jest.fn().mockResolvedValue([]),
+    });
+  });
 
   it('reports an operational API', () => {
     const result = controller.check();
@@ -14,13 +25,23 @@ describe('HealthController', () => {
     expect(Number.isNaN(Date.parse(result.timestamp))).toBe(false);
   });
 
-  it('reports readiness when MongoDB is connected', () => {
-    expect(controller.ready().status).toBe('ok');
+  it('reports readiness when Firestore is reachable', async () => {
+    await expect(controller.ready()).resolves.toMatchObject({ status: 'ok' });
   });
 
-  it('fails readiness when MongoDB is disconnected', () => {
-    connection.readyState = ConnectionStates.disconnected;
-    expect(() => controller.ready()).toThrow(ServiceUnavailableException);
-    connection.readyState = ConnectionStates.connected;
+  it('fails readiness when Firestore is unavailable', async () => {
+    (firebaseService.getFirestore as jest.Mock).mockReturnValue({
+      listCollections: jest.fn().mockRejectedValue(new Error('unavailable')),
+    });
+
+    await expect(controller.ready()).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+    await expect(controller.ready()).rejects.toMatchObject({
+      response: {
+        status: 'unavailable',
+        dependency: 'firestore',
+      },
+    });
   });
 });

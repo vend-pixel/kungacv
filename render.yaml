@@ -17,10 +17,21 @@ services:
         value: production
       - key: SERVER_HOST
         value: 0.0.0.0
-      - key: MONGO_DB_NAME
-        value: kungacv
+      - key: FIREBASE_PROJECT_ID
+        value: gen-lang-client-0860311931
+      - key: FIREBASE_DATABASE_ID
+        value: ai-studio-android-kungacvv-9a00b0bf-7293-46bf-9698-bb6e88fff89c
+      - key: FIREBASE_USE_APPLICATION_DEFAULT_CREDENTIALS
+        value: "true"
+      - key: GCP_WORKLOAD_IDENTITY_PROVIDER
+        sync: false
+      - key: GCP_SERVICE_ACCOUNT_EMAIL
+        sync: false
       - key: CLIENT_URL
         value: https://kungacv-client.onrender.com
+      # Legacy Atlas settings retained temporarily; the Firestore API ignores them.
+      - key: MONGO_DB_NAME
+        value: kungacv
       - key: MONGO_URI
         sync: false
       - key: MONGO_AUTH_SOURCE
@@ -90,10 +101,23 @@ services:
         value: staging
       - key: SERVER_HOST
         value: 0.0.0.0
-      - key: MONGO_DB_NAME
-        value: kungacv_staging
+      # Use a separate staging GCP project to keep project-scoped Firestore IAM isolated.
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      # Set a Firestore database ID in that staging-only project.
+      - key: FIREBASE_DATABASE_ID
+        sync: false
+      - key: FIREBASE_USE_APPLICATION_DEFAULT_CREDENTIALS
+        value: "true"
+      - key: GCP_WORKLOAD_IDENTITY_PROVIDER
+        sync: false
+      - key: GCP_SERVICE_ACCOUNT_EMAIL
+        sync: false
       - key: CLIENT_URL
         value: https://kungacv-client-staging.onrender.com
+      # Legacy Atlas settings retained temporarily; the Firestore API ignores them.
+      - key: MONGO_DB_NAME
+        value: kungacv_staging
       - key: MONGO_URI
         sync: false
       - key: MONGO_AUTH_SOURCE

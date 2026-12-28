@@ -1,18 +1,86 @@
 export const PLACEHOLDER_JWT_SECRET = 'your_secret_key_change_me';
 
-export function buildMongoUri(baseUri: string, databaseName: string): string {
-  const uri = new URL(baseUri);
-  if (!uri.pathname || uri.pathname === '/') {
-    uri.pathname = `/${encodeURIComponent(databaseName)}`;
+export interface FirebaseConfig {
+  projectId?: string;
+  databaseId?: string;
+  clientEmail?: string;
+  privateKey?: string;
+  serviceAccountJson?: string;
+  credentialsPath?: string;
+  useApplicationDefaultCredentials?: boolean;
+}
+
+export interface FirebaseServiceAccount {
+  project_id: string;
+  client_email: string;
+  private_key: string;
+  [key: string]: unknown;
+}
+
+export function normalizeFirebasePrivateKey(
+  privateKey?: string,
+): string | undefined {
+  return privateKey?.replace(/\\n/g, '\n');
+}
+
+export function parseFirebaseServiceAccountJson(
+  value?: string,
+): FirebaseServiceAccount | undefined {
+  if (!value?.trim()) return undefined;
+
+  const candidates = [value.trim()];
+  if (!value.trim().startsWith('{')) {
+    try {
+      candidates.push(Buffer.from(value.trim(), 'base64').toString('utf8'));
+    } catch {
+      return undefined;
+    }
   }
-  return uri.toString();
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.project_id === 'string' &&
+        typeof parsed.client_email === 'string' &&
+        typeof parsed.private_key === 'string'
+      ) {
+        return {
+          ...parsed,
+          private_key: normalizeFirebasePrivateKey(parsed.private_key),
+        };
+      }
+    } catch {
+      // Try the next representation; malformed optional Firebase config must not block boot.
+    }
+  }
+
+  return undefined;
+}
+
+export function isFirebaseConfigured(config: FirebaseConfig): boolean {
+  if (parseFirebaseServiceAccountJson(config.serviceAccountJson)) return true;
+
+  const hasInlineCredentials = Boolean(
+    config.projectId?.trim() &&
+      config.clientEmail?.trim() &&
+      normalizeFirebasePrivateKey(config.privateKey)?.trim(),
+  );
+
+  return (
+    hasInlineCredentials ||
+    Boolean(config.credentialsPath?.trim()) ||
+    config.useApplicationDefaultCredentials === true
+  );
 }
 
 export function validateEnvironment(env: Record<string, unknown>) {
   const required = [
-    ['MONGO_URI', env.MONGO_URI || env.MONGODB_URI],
-    ['MONGO_DB_NAME', env.MONGO_DB_NAME],
     ['JWT_SECRET', env.JWT_SECRET],
+    ['FIREBASE_PROJECT_ID', env.FIREBASE_PROJECT_ID],
+    ['FIREBASE_DATABASE_ID', env.FIREBASE_DATABASE_ID],
   ] as const;
   const missing = required
     .filter(([, value]) => !String(value || '').trim())
@@ -20,6 +88,26 @@ export function validateEnvironment(env: Record<string, unknown>) {
   if (missing.length > 0) {
     throw new Error(
       `Missing required environment variables: ${missing.join(', ')}`,
+    );
+  }
+
+  const hasFirebaseCredentials = Boolean(
+    parseFirebaseServiceAccountJson(
+      String(env.FIREBASE_SERVICE_ACCOUNT_JSON || ''),
+    ) ||
+      (env.FIREBASE_PROJECT_ID &&
+        env.FIREBASE_CLIENT_EMAIL &&
+        normalizeFirebasePrivateKey(String(env.FIREBASE_PRIVATE_KEY || ''))
+          ?.trim()) ||
+      env.FIREBASE_CREDENTIALS_PATH ||
+      env.GOOGLE_APPLICATION_CREDENTIALS ||
+      env.GCP_WORKLOAD_IDENTITY_PROVIDER ||
+      String(env.FIREBASE_USE_APPLICATION_DEFAULT_CREDENTIALS || '') ===
+        'true',
+  );
+  if (!hasFirebaseCredentials) {
+    throw new Error(
+      'Missing Firebase credentials: configure service-account credentials or Application Default Credentials',
     );
   }
 
@@ -41,13 +129,7 @@ export default () => ({
     host: process.env.SERVER_HOST || '0.0.0.0',
     port: process.env.PORT || process.env.SERVER_PORT || 3000,
   },
-  mongo_db: {
-    url: process.env.MONGO_URI || process.env.MONGODB_URI,
-    db_name: process.env.MONGO_DB_NAME,
-    auth_source: process.env.MONGO_AUTH_SOURCE,
-    user: process.env.MONGO_USERNAME || process.env.MONGODB_USERNAME || '',
-    password: process.env.MONGO_PASSWORD || process.env.MONGODB_PASSWORD || '',
-  },
+
   jsonwebtoken: {
     jwt_secret: process.env.JWT_SECRET,
   },
@@ -57,6 +139,19 @@ export default () => ({
       process.env.PAYCHANGU_WEBHOOK_SECRET || process.env.PAYCHANGU_SECRET_KEY,
     pro_price_mwk: Number(process.env.PAYCHANGU_PRO_PRICE_MWK) || 5000,
     pro_pass_days: Number(process.env.PAYCHANGU_PRO_PASS_DAYS) || 30,
+  },
+  firebase: {
+    projectId: process.env.FIREBASE_PROJECT_ID,
+    databaseId: process.env.FIREBASE_DATABASE_ID,
+    clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+    privateKey: normalizeFirebasePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
+    serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+    credentialsPath: process.env.FIREBASE_CREDENTIALS_PATH,
+    useApplicationDefaultCredentials: Boolean(
+      process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+        process.env.GCP_WORKLOAD_IDENTITY_PROVIDER ||
+        process.env.FIREBASE_USE_APPLICATION_DEFAULT_CREDENTIALS === 'true',
+    ),
   },
   cloudinary: {
     cloud_name: process.env.CLOUDINARY_CLOUD_NAME,

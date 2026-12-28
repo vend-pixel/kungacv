@@ -6,7 +6,7 @@ The repository defines six Render web services in [`render.yaml`](../render.yaml
 
 | Service | Runtime      | Build                                                   | Start                                     | Health check    |
 | ------- | ------------ | ------------------------------------------------------- | ----------------------------------------- | --------------- |
-| API     | Node/NestJS  | `cd backend && npm ci && npm run build`                 | `cd backend && npm run start:prod`        | `/health/ready` |
+| API     | Node 24.12+/NestJS | `cd backend && npm ci && npm run build`              | `cd backend && npm run start:prod`        | `/health/ready` |
 | Client  | Node/Next.js | `cd frontend/kungacv_client && npm ci && npm run build` | `cd frontend/kungacv_client && npm start` | Render default  |
 | Admin   | Node/Next.js | `cd frontend/kungacv_admin && npm ci && npm run build`  | `cd frontend/kungacv_admin && npm start`  | Render default  |
 
@@ -16,20 +16,21 @@ The services use Frankfurt to reduce latency for Malawi and regional users. Free
 
 1. Connect the GitHub repository `vend-pixel/kungacv` to Render.
 2. Create the Blueprint from `render.yaml`, or create the six services with the same names and commands.
-3. Enter staging secrets into the `*-staging` API service and production secrets into `kungacv-api`.
-4. Set `NEXT_PUBLIC_API_URL` on each client service to the matching API URL. Because this is a public Next.js build variable, changing it requires a new client build.
-5. Confirm the API `/health/ready` endpoint returns HTTP 200 before testing authentication or payments. Use `/health/live` to distinguish a running process from a Mongo-ready service.
+3. Configure Firebase Workload Identity Federation for each API environment. Production uses the selected Firestore database; staging must use a separate database ID and must never point at production.
+4. Enter the environment-specific JWT, PayChangu, Cloudinary, and OIDC values into Render. Do not upload a service-account private key for Render.
+5. Set `NEXT_PUBLIC_API_URL` on each client service to the matching API URL. Because this is a public Next.js build variable, changing it requires a new client build.
+6. Confirm `/health/ready` returns HTTP 200 before testing authentication or payments. Use `/health/live` to distinguish a running process from a Firestore-ready service.
 
 ## Required API environment variables
 
-Non-secret defaults are defined in the Blueprint. The following values must be supplied in Render and must not be committed:
+Non-secret defaults are defined in the Blueprint. Configure the following environment-specific values in Render; secret values must not be committed:
 
 | Variable                                       | Purpose                                                         |
 | ---------------------------------------------- | --------------------------------------------------------------- |
-| `MONGO_URI`                                    | MongoDB connection endpoint                                     |
-| `MONGO_DB_NAME`                                | Database name used by the API                                   |
-| `MONGO_AUTH_SOURCE`                            | MongoDB authentication source                                   |
-| `MONGO_USERNAME` / `MONGO_PASSWORD`            | Database credentials when required                              |
+| `FIREBASE_PROJECT_ID`                          | Firebase project containing the selected Firestore database    |
+| `FIREBASE_DATABASE_ID`                         | Named Firestore database ID for this environment                |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER`               | Workload Identity Pool provider resource for Render OIDC        |
+| `GCP_SERVICE_ACCOUNT_EMAIL`                    | Optional Google service account to impersonate                    |
 | `JWT_SECRET`                                   | Token signing secret; use a unique random value per environment |
 | `PAYCHANGU_SECRET_KEY`                         | PayChangu API credential                                        |
 | `PAYCHANGU_WEBHOOK_SECRET`                     | Webhook HMAC secret                                             |
@@ -38,9 +39,9 @@ Non-secret defaults are defined in the Blueprint. The following values must be s
 | `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | Cloudinary server-side upload credentials                       |
 | `CLOUDINARY_FOLDER`                            | Root folder for template previews; default `kungacv/templates`  |
 
-`MONGO_URI`, `MONGO_DB_NAME`, and `JWT_SECRET` are required at startup. The API also accepts Atlas-generated aliases `MONGODB_URI`, `MONGODB_USERNAME`, and `MONGODB_PASSWORD`. In production, `JWT_SECRET` must be at least 32 characters and must not use the placeholder from `.env.example`. When MongoDB credentials are supplied, the API passes the configured authentication values to Mongoose.
+`FIREBASE_PROJECT_ID`, `FIREBASE_DATABASE_ID`, and `JWT_SECRET` are required. In production, `JWT_SECRET` must be at least 32 characters and must not use the placeholder from `.env.example`. The backend requires Node.js 24.12 or newer for the resolved Firebase Admin dependencies.
 
-Use a separate Mongo database, JWT secret, and PayChangu test credentials for staging. Never copy production secrets into GitHub Actions or local issue comments.
+Web and Android data share one Firestore database but use separate collection namespaces. Production uses project `gen-lang-client-0860311931` and database `ai-studio-android-kungacvv-9a00b0bf-7293-46bf-9698-bb6e88fff89c`. Atlas is empty/disposable; no Mongo export or dual-write phase is required. The legacy Atlas values remain declared in `render.yaml` temporarily so an early Blueprint sync does not remove existing settings; the Firestore API ignores them. Remove them only after the Firestore-backed API has been deployed and verified.
 
 ### Create the first administrator
 
@@ -79,13 +80,21 @@ Use the manual workflow dispatch with `dry_run=true` first. It validates the Ren
 Environment-variable review rules:
 
 - Keep `sync: false` declarations in `render.yaml`; values belong in Render’s encrypted environment settings or an approved secret manager.
-- Use separate Render service IDs, databases, JWT secrets, payment credentials, and signup tokens for staging and production.
+- Use separate Render service IDs, GCP projects/Firestore databases, JWT secrets, payment credentials, and signup tokens for staging and production.
 - Do not echo environment variables, serialize `process.env`, or include request headers in CI output. GitHub masks registered secrets, but masking is not a substitute for avoiding logs.
 - Grant the Render API key only the minimum service-management scope required and rotate that key independently.
 - After a failed rotation, confirm whether the Render variable update succeeded before retrying; a deploy failure can leave the new value stored but not loaded by the running service.
 - Revoke the old token by completing a successful deploy, then verify `/admin/signup` rejects the old value and accepts no signup request without the new value.
 
-Template preview uploads use Cloudinary. Enter `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` as encrypted Render environment variables for each API service. The API stores only the returned secure URL and public ID in MongoDB; Cloudinary secrets never reach the browser. Preview uploads are limited to 5 MB and JPEG, PNG, or WebP images. Use separate Cloudinary folders or credentials for staging and production when practical.
+Use Workload Identity Federation (Render OIDC → Google Workload Identity Pool) for Render. Set `GCP_WORKLOAD_IDENTITY_PROVIDER` to the provider resource name; optionally set `GCP_SERVICE_ACCOUNT_EMAIL` if using service-account impersonation. After redeploy, Render creates the external-account ADC configuration and sets `GOOGLE_APPLICATION_CREDENTIALS` automatically. Do not set `GOOGLE_APPLICATION_CREDENTIALS` manually, load the generated external-account file with `cert()`, or create a long-lived service-account key for Render. The Firebase Admin SDK uses `applicationDefault()` to consume Render’s managed ADC credentials.
+
+For local development, use `gcloud auth application-default login` with `FIREBASE_USE_APPLICATION_DEFAULT_CREDENTIALS=true`, or a dedicated local service-account credential configured outside version control. Never commit credential files or private keys.
+
+Staging uses the separate GCP/Firebase project `kungacv-staging-api` (project number `140173261558`) and its own default Firestore database. Production uses project `gen-lang-client-0860311931` and database `ai-studio-android-kungacvv-9a00b0bf-7293-46bf-9698-bb6e88fff89c`. Keep staging and production IAM principals, service-account access, and environment-specific secrets separate; `roles/datastore.user` is project-scoped. Never point staging at production or copy production credentials into staging.
+
+The API now requires Firestore for web and mobile persistence. `/health/ready` checks access to the configured Firestore database; `/health/live` only checks process liveness. The protected dashboard combines web and mobile metrics when both collection namespaces are available. Atlas is empty/disposable; no Mongo export or dual-write phase is required. The legacy Atlas values remain declared in `render.yaml` temporarily so an early Blueprint sync does not remove existing settings; the Firestore API ignores them. Remove them only after the Firestore-backed API has been deployed and verified.
+
+Template preview uploads use Cloudinary. Enter `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` as encrypted Render environment variables for each API service. The API stores only the returned secure URL and public ID in the `webTemplates` Firestore collection; Cloudinary secrets never reach the browser. Preview uploads are limited to 5 MB and JPEG, PNG, or WebP images. Use separate Cloudinary folders or credentials for staging and production when practical.
 
 ### Configure Cloudinary for the production API
 
@@ -109,11 +118,9 @@ Template preview uploads use Cloudinary. Enter `CLOUDINARY_CLOUD_NAME`, `CLOUDIN
    Authorization: Bearer <admin JWT>
    ```
 
-6. Confirm the template record stores a Cloudinary `previewUrl` and `previewPublicId`. Do not expect the Cloudinary secret or signed upload data in any API response.
+5. Confirm the template record stores a Firestore document in `webTemplates` with a Cloudinary `previewUrl` and `previewPublicId`. Do not expect the Cloudinary secret or signed upload data in any API response.
 
-If Render logs `Missing required environment variables: MONGO_URI, JWT_SECRET`, the service is failing before Nest starts. In the Render dashboard, open both `kungacv-api` and `kungacv-api-staging`, add the missing values under **Environment**, save, and redeploy. The `sync: false` entries in `render.yaml` declare secrets but intentionally do not provide their values. Confirm the next deploy logs `server_started` and that `/health/ready` returns HTTP 200.
-
-For MongoDB Atlas, set `MONGODB_URI` or `MONGO_URI` to the complete driver URI, including any `?appName=...` query. Set `MONGO_DB_NAME=kungacv`. The API inserts the database name before query parameters, so the Atlas-generated URI format is supported. Do not leave `<db_password>` as a literal placeholder; use the actual database-user password, URL-encoding reserved characters when necessary. Atlas Network Access must also allow Render’s outbound connection.
+If Render reports missing Firebase or JWT configuration, update the matching API service environment, confirm its Firestore database ID is environment-specific, and verify its OIDC ADC configuration before redeploying. The `sync: false` entries in `render.yaml` declare values that must be provisioned in Render; they do not create the Google identity federation or credentials automatically. Confirm `/health/ready` returns HTTP 200 after the Google service account has Firestore access.
 
 ## Release procedure
 
@@ -124,9 +131,9 @@ For MongoDB Atlas, set `MONGODB_URI` or `MONGO_URI` to the complete driver URI, 
 5. Confirm the three production Render services deploy the same commit.
 6. Record the release tag and deploy IDs in the release notes.
 
-## Database indexes and rate limits
+## Firestore indexes and rate limits
 
-Mongoose creates the declared collection indexes during service startup. Review index-build output after the first production deploy and verify the expected indexes with MongoDB `db.collection.getIndexes()` for `users`, `resumes`, `payments`, `purchases`, and `subscriptions`. For large existing collections, schedule index creation during a low-traffic window and confirm there are no duplicate `purchases.uid` values before the unique index is built.
+Firestore creates single-field indexes automatically. If a query needs a composite index, the Firestore error includes a link to create it; add the resulting index to the project’s Firebase configuration and deploy it with the application. The API uses transactional document-ID indexes for normalized user emails, template slugs, and pricing-package slugs.
 
 The API currently applies per-IP in-memory limits to login, signup, admin authentication, payment initiation, and payment webhooks. Responses include `X-RateLimit-*`, `RateLimit-Policy`, and `Retry-After` headers when a quota is active. These limits reset when an instance restarts and are not shared across multiple API instances.
 
@@ -151,7 +158,7 @@ Render keeps prior deploys for each service. Open the affected service, select t
 - Monitor Render deploy events and logs after every production release.
 - Confirm CORS allows only the matching client URL plus explicitly documented origins.
 - Confirm payment webhooks use HTTPS and signature validation remains enabled.
-- Rotate JWT, database, and payment secrets after suspected exposure.
-- Keep the `develop` staging database disposable and scrubbed of real user data.
+- Rotate JWT, OIDC federation bindings, and payment secrets after suspected exposure.
+- Keep the `develop` staging Firestore database separate, disposable, and scrubbed of real user data.
 - Monitor rate-limit responses and review whether legitimate PayChangu webhook retries are being throttled.
 - Treat missing required Render secrets as a deployment-blocking configuration error, not an application retry condition.

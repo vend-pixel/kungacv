@@ -1,73 +1,114 @@
 // THIRD PARTY IMPORTS
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Timestamp } from 'firebase-admin/firestore';
 import { nanoid } from 'nanoid';
 
 // INNER IMPORTS
-import { Resume } from '../schema/resume.schema';
+import { FirebaseService } from '../../firebase/firebase.service';
 import { CreateResumeDto, UpdateResumeDto } from '../dto';
+
+type ResumeRecord = {
+  resume_uid: string;
+  user_uid: string;
+  title: string;
+  template: string;
+  content: Record<string, any>;
+  createdAt: Date;
+  updatedAt: Date;
+};
 
 @Injectable()
 export class ResumeService {
-  constructor(@InjectModel(Resume.name) private resumeModel: Model<Resume>) {}
+  constructor(private readonly firebaseService: FirebaseService) {}
 
   async list(user: any) {
-    return this.resumeModel
-      .find({ user_uid: user.uid })
-      .sort({ updatedAt: -1 })
-      .select('-content')
-      .lean();
+    const snapshot = await this.getCollection()
+      .where('user_uid', '==', user.uid)
+      .orderBy('updatedAt', 'desc')
+      .get();
+
+    return snapshot.docs.map((doc) => {
+      const resume = { ...doc.data() };
+      delete resume.content;
+      return this.toResponse(resume);
+    });
   }
 
   async create(user: any, dto: CreateResumeDto) {
-    const payload = {
+    const now = new Date();
+    const resume: ResumeRecord = {
       resume_uid: nanoid(),
       user_uid: user.uid,
       title: dto.title?.trim() || 'Untitled resume',
       template: dto.template || 'standard',
       content: dto.content || {},
+      createdAt: now,
+      updatedAt: now,
     };
-    return this.resumeModel.create(payload);
+
+    await this.getCollection().doc(resume.resume_uid).set(resume);
+    return this.toResponse(resume);
   }
 
   async getOne(user: any, resumeUid: string) {
-    const resume = await this.resumeModel.findOne({
-      resume_uid: resumeUid,
-      user_uid: user.uid,
-    });
-    if (!resume) {
+    const snapshot = await this.getCollection().doc(resumeUid).get();
+    const resume = snapshot.exists ? snapshot.data() : undefined;
+    if (!resume || resume.user_uid !== user.uid) {
       throw new NotFoundException('resume not found');
     }
-    return resume;
+    return this.toResponse(resume);
   }
 
   async update(user: any, resumeUid: string, dto: UpdateResumeDto) {
     const resume = await this.getOne(user, resumeUid);
+    const updates: Record<string, any> = {
+      content: dto.content,
+      updatedAt: new Date(),
+    };
     if (dto.title !== undefined) {
-      resume.title = dto.title.trim() || 'Untitled resume';
+      updates.title = dto.title.trim() || 'Untitled resume';
     }
     if (dto.template !== undefined) {
-      resume.template = dto.template;
+      updates.template = dto.template;
     }
-    resume.content = dto.content;
-    return resume.save();
+
+    await this.getCollection().doc(resumeUid).update(updates);
+    return this.toResponse({ ...resume, ...updates });
   }
 
   async remove(user: any, resumeUid: string) {
     const resume = await this.getOne(user, resumeUid);
-    await resume.deleteOne();
+    await this.getCollection().doc(resumeUid).delete();
     return { resume_uid: resume.resume_uid, deleted: true };
   }
 
   async duplicate(user: any, resumeUid: string) {
     const source = await this.getOne(user, resumeUid);
-    return this.resumeModel.create({
-      resume_uid: nanoid(),
-      user_uid: user.uid,
+    return this.create(user, {
       title: `Copy of ${source.title}`,
       template: source.template,
       content: source.content || {},
     });
+  }
+
+  private getCollection() {
+    return this.firebaseService.getFirestore().collection('webResumes');
+  }
+
+  private toResponse(resume: Record<string, any>): Record<string, any> {
+    return {
+      ...resume,
+      createdAt: this.toDate(resume.createdAt),
+      updatedAt: this.toDate(resume.updatedAt),
+    };
+  }
+
+  private toDate(
+    value: Date | Timestamp | string | undefined,
+  ): Date | undefined {
+    if (value instanceof Timestamp) return value.toDate();
+    if (value instanceof Date) return value;
+    if (typeof value === 'string') return new Date(value);
+    return value;
   }
 }

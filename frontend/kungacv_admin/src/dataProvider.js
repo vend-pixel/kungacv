@@ -4,64 +4,73 @@ const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "https://kungacv-api.onrender.com";
 
 const RESOURCE_CONFIG = {
-  templates: {
-    path: "admin/templates",
-    collection: "templates",
-    singular: "template",
-  },
-  pricing: {
-    path: "admin/pricing",
-    collection: "subscriptions",
-    singular: "subscription",
-  },
-  payments: {
-    path: "admin/payments",
-    collection: "payments",
-    singular: "payment",
-  },
+  templates: { path: "admin/templates", collection: "templates", singular: "template" },
+  pricing: { path: "admin/pricing", collection: "subscriptions", singular: "subscription" },
+  payments: { path: "admin/payments", collection: "payments", singular: "payment" },
   users: { path: "admin/get-users", collection: "users", singular: "user" },
+  "mobile-users": { path: "admin/mobile/users", collection: "users", singular: "user", mobile: true },
+  "mobile-documents": { path: "admin/mobile/documents", collection: "documents", singular: "document", mobile: true },
+  "mobile-applications": { path: "admin/mobile/applications", collection: "applications", singular: "application", mobile: true },
+  "mobile-releases": { path: "admin/mobile/releases", collection: "releases", singular: "release", mobile: true },
+  "mobile-config": { path: "admin/mobile/config", collection: "config", singular: "config", mobile: true },
+  "mobile-bug-reports": { path: "admin/mobile/bug-reports", collection: "bugReports", singular: "bugReport", mobile: true },
+  "mobile-audit-logs": { path: "admin/mobile/audit-logs", collection: "auditLogs", singular: "auditLog", mobile: true },
 };
 
 const LIST_FILTERS = {
-  templates: [
-    "search",
-    "access",
-    "active",
-    "published",
-    "packageUid",
-    "includeDeleted",
-  ],
+  templates: ["search", "access", "active", "published", "packageUid", "includeDeleted"],
   pricing: ["search", "active", "includeDeleted"],
   payments: ["status", "plan", "userUid", "txRef", "from", "to"],
   users: ["name", "email", "active"],
+  "mobile-users": ["search"],
+  "mobile-documents": ["search", "type", "status", "userId"],
+  "mobile-applications": ["search", "status", "userId"],
+  "mobile-releases": ["search"],
+  "mobile-bug-reports": ["search", "status", "category", "version"],
+  "mobile-audit-logs": ["actorUid", "action", "targetPath", "from", "to"],
 };
 
-const configFor = (resource) =>
-  RESOURCE_CONFIG[resource] || {
-    path: `admin/${resource}`,
-    collection: resource,
-    singular: resource.endsWith("s") ? resource.slice(0, -1) : resource,
-  };
+export class MobileApiError extends HttpError {
+  constructor(message, status, body = {}) {
+    super(message, status, body);
+    this.name = "MobileApiError";
+    this.mobile = true;
+    this.configured = body.configured;
+  }
+}
 
-const endpointFor = (resource, operation, id) => {
+export const isMobileNotConfiguredError = (error) =>
+  error?.mobile === true && error.status === 503 && error.configured === false;
+
+const configFor = (resource) => RESOURCE_CONFIG[resource] || {
+  path: `admin/${resource}`,
+  collection: resource,
+  singular: resource.endsWith("s") ? resource.slice(0, -1) : resource,
+};
+
+const encode = (value) => encodeURIComponent(String(value));
+
+function endpointFor(resource, operation, id) {
   if (resource === "users") {
     if (operation === "create") return "admin/create-user";
-    if (operation === "update")
-      return `admin/update-user/${encodeURIComponent(id)}`;
-    if (operation === "delete")
-      return `admin/delete-user/${encodeURIComponent(id)}`;
+    if (operation === "update") return `admin/update-user/${encode(id)}`;
+    if (operation === "delete") return `admin/delete-user/${encode(id)}`;
   }
+  if (resource === "mobile-documents" || resource === "mobile-applications") {
+    const [userId, recordId] = String(id).split(":", 2);
+    if (!userId || !recordId) throw new HttpError("Invalid mobile record id", 400);
+    const segment = resource === "mobile-documents" ? "documents" : "applications";
+    return `admin/mobile/${segment}/${encode(userId)}/${encode(recordId)}`;
+  }
+  if (resource === "mobile-config") return "admin/mobile/config";
   const config = configFor(resource);
-  return id === undefined
-    ? config.path
-    : `${config.path}/${encodeURIComponent(id)}`;
-};
+  return id === undefined ? config.path : `${config.path}/${encode(id)}`;
+}
 
 const authHeaders = (extra = {}) => {
-  const token =
-    typeof window !== "undefined"
-      ? localStorage.getItem("admin_access_token")
-      : null;
+  const token = typeof window !== "undefined"
+    ? localStorage.getItem("admin_access_token")
+    : null;
   return {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...extra,
@@ -81,12 +90,16 @@ async function request(path, options = {}) {
     const message = Array.isArray(body.message)
       ? body.message.join(", ")
       : body.message || `Request failed (${response.status})`;
-    throw new HttpError(message, response.status, body);
+    const mobile = path.startsWith("admin/mobile/");
+    throw mobile
+      ? new MobileApiError(message, response.status, body)
+      : new HttpError(message, response.status, body);
   }
   return body;
 }
 
 function withId(record, fallback) {
+  if (!record || typeof record !== "object") return { id: fallback };
   return {
     ...record,
     id: record.id || record.uid || record.tx_ref || fallback,
@@ -105,37 +118,60 @@ function queryFor(resource, params) {
   if (resource === "users") query.set("count", "true");
   const sortField = params.sort?.field;
   if (sortField) query.set("sort", sortField);
-  if (params.sort?.order) query.set("order", params.sort.order.toLowerCase());
+  if (params.sort?.order) {
+    query.set("order", configFor(resource).mobile ? params.sort.order.toUpperCase() : params.sort.order.toLowerCase());
+  }
+
   const allowed = LIST_FILTERS[resource] || [];
-  Object.entries(params.filter || {}).forEach(([key, value]) => {
-    if (
-      allowed.includes(key) &&
-      value !== undefined &&
-      value !== null &&
-      value !== ""
-    ) {
-      query.set(key, String(value));
-    }
-  });
+  const filters = Object.fromEntries(
+    Object.entries(params.filter || {}).filter(([key, value]) =>
+      allowed.includes(key) && value !== undefined && value !== null && value !== "",
+    ),
+  );
+  if (configFor(resource).mobile) {
+    if (Object.keys(filters).length) query.set("filter", JSON.stringify(filters));
+  } else {
+    Object.entries(filters).forEach(([key, value]) => query.set(key, String(value)));
+  }
   return query.toString();
 }
 
-async function postAction(resource, id, action) {
-  const body = await request(
-    `${configFor(resource).path}/${encodeURIComponent(id)}/${action}`,
-    { method: "POST", body: JSON.stringify({}) },
-  );
+function mappedRecord(resource, body, fallback) {
   const config = configFor(resource);
-  return { data: withId(body[config.singular], id) };
+  const record = body[config.singular] || body[config.collection]?.[0] || body.user || body.payment || body.subscription || body.template;
+  if (resource === "mobile-users" && record) {
+    return withId({
+      ...record,
+      counts: body.counts,
+      profilePresent: body.profilePresent,
+      settingsPresent: body.settingsPresent,
+      lastUpdated: body.lastUpdated,
+      recentDocuments: body.recentDocuments,
+      recentApplications: body.recentApplications,
+    }, fallback);
+  }
+  return withId(record, fallback);
+}
+
+async function postAction(resource, id, action) {
+  const body = await request(`${configFor(resource).path}/${encode(id)}/${action}`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  return { data: mappedRecord(resource, body, id) };
 }
 
 const dataProvider = {
   async getList(resource, params) {
     const config = configFor(resource);
-    const body = await request(`${config.path}?${queryFor(resource, params)}`);
+    const query = queryFor(resource, params);
+    const body = await request(`${config.path}${query ? `?${query}` : ""}`);
     const rows = body[config.collection] || [];
     return {
-      data: rows.map((row, index) => withId(row, `${resource}-${index}`)),
+      data: rows.map((row, index) => withId(
+        body.truncated ? { ...row, __truncatedScan: true } : row,
+        `${resource}-${index}`,
+      )),
       total: body.count ?? rows.length,
     };
   },
@@ -143,66 +179,46 @@ const dataProvider = {
   async getOne(resource, params) {
     const config = configFor(resource);
     const body = await request(endpointFor(resource, "getOne", params.id));
-    return {
-      data: withId(
-        body[config.singular] ||
-          body.user ||
-          body.payment ||
-          body.subscription ||
-          body.template ||
-          body.users?.[0],
-        params.id,
-      ),
-    };
+    return { data: mappedRecord(resource, body, params.id) };
   },
 
   async create(resource, params) {
-    if (resource === "payments")
-      throw new HttpError("Payments are read-only", 405);
-    const config = configFor(resource);
+    if (resource === "payments") throw new HttpError("Payments are read-only", 405);
+    if (configFor(resource).mobile) throw new HttpError(`${resource} cannot be created in the admin UI`, 405);
     const body = await request(endpointFor(resource, "create"), {
       method: "POST",
       body: JSON.stringify(withoutId(params.data)),
     });
-    const record = body[config.singular] || body.template || body.subscription;
-    return { data: withId(record, params.data.id) };
+    return { data: mappedRecord(resource, body, params.data.id) };
   },
 
   async update(resource, params) {
-    if (resource === "payments")
-      throw new HttpError("Payments are read-only", 405);
-    const config = configFor(resource);
+    if (resource === "payments") throw new HttpError("Payments are read-only", 405);
+    if (resource === "mobile-config") return dataProvider.updatePlatformConfig(withoutId(params.data));
+    if (resource === "mobile-bug-reports") {
+      return dataProvider.updateBugReportStatus(params.id, params.data.status);
+    }
+    if (["mobile-users", "mobile-documents", "mobile-applications", "mobile-releases", "mobile-audit-logs"].includes(resource)) {
+      throw new HttpError(`${resource} is read-only`, 405);
+    }
     const body = await request(endpointFor(resource, "update", params.id), {
       method: "PATCH",
       body: JSON.stringify(withoutId(params.data)),
     });
-    return {
-      data: withId(
-        body[config.singular] || body.template || body.subscription || body.user,
-        params.id,
-      ),
-    };
+    return { data: mappedRecord(resource, body, params.id) };
   },
 
   async delete(resource, params) {
-    if (resource === "payments")
-      throw new HttpError("Payments are read-only", 405);
+    if (resource === "payments") throw new HttpError("Payments are read-only", 405);
+    if (resource === "mobile-users") return dataProvider.deleteMobileUser(params.id, true);
+    if (configFor(resource).mobile) throw new HttpError(`${resource} is read-only`, 405);
     const config = configFor(resource);
-    const body = await request(endpointFor(resource, "delete", params.id), {
-      method: "DELETE",
-    });
-    return {
-      data: withId(
-        body[config.singular] || body.template || body.subscription || body.user,
-        params.id,
-      ),
-    };
+    const body = await request(endpointFor(resource, "delete", params.id), { method: "DELETE" });
+    return { data: mappedRecord(resource, body, params.id) };
   },
 
   async getMany(resource, params) {
-    const records = await Promise.all(
-      params.ids.map((id) => dataProvider.getOne(resource, { id })),
-    );
+    const records = await Promise.all(params.ids.map((id) => dataProvider.getOne(resource, { id })));
     return { data: records.map((result) => result.data) };
   },
 
@@ -214,59 +230,60 @@ const dataProvider = {
   },
 
   async updateMany(resource, params) {
-    const results = await Promise.all(
-      params.ids.map((id) =>
-        dataProvider.update(resource, { id, data: params.data }),
-      ),
-    );
+    const results = await Promise.all(params.ids.map((id) => dataProvider.update(resource, { id, data: params.data })));
     return { data: results.map((result) => result.data.id) };
   },
 
   async deleteMany(resource, params) {
-    const results = await Promise.all(
-      params.ids.map((id) => dataProvider.delete(resource, { id })),
-    );
+    const results = await Promise.all(params.ids.map((id) => dataProvider.delete(resource, { id })));
     return { data: results.map((result) => result.data.id) };
   },
 
-  async activatePricing(id) {
-    return postAction("pricing", id, "activate");
+  async getDashboard() {
+    return request("admin/dashboard");
   },
 
-  async disablePricing(id) {
-    return postAction("pricing", id, "disable");
+  async updateBugReportStatus(id, status) {
+    const body = await request(`admin/mobile/bug-reports/${encode(id)}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+    return { data: mappedRecord("mobile-bug-reports", body, id) };
   },
 
-  async publishTemplate(id) {
-    return postAction("templates", id, "publish");
+  async updatePlatformConfig(data) {
+    const body = await request("admin/mobile/config", {
+      method: "PUT",
+      body: JSON.stringify(withoutId(data)),
+    });
+    return { data: mappedRecord("mobile-config", body, "public") };
   },
 
-  async disableTemplate(id) {
-    return postAction("templates", id, "disable");
+  async deleteMobileUser(uid, confirm = false) {
+    const body = await request(`admin/mobile/users/${encode(uid)}?confirm=${confirm ? "true" : "false"}`, {
+      method: "DELETE",
+    });
+    return { data: withId(body.user || body, uid) };
   },
+
+  async activatePricing(id) { return postAction("pricing", id, "activate"); },
+  async disablePricing(id) { return postAction("pricing", id, "disable"); },
+  async publishTemplate(id) { return postAction("templates", id, "publish"); },
+  async disableTemplate(id) { return postAction("templates", id, "disable"); },
 
   async uploadTemplatePreview(templateUid, file) {
     const formData = new FormData();
     formData.append("file", file);
-    const token =
-      typeof window !== "undefined"
-        ? localStorage.getItem("admin_access_token")
-        : null;
-    const response = await fetch(
-      `${API_BASE}/admin/templates/${encodeURIComponent(templateUid)}/preview`,
-      {
-        method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: formData,
-      },
-    );
+    const token = typeof window !== "undefined" ? localStorage.getItem("admin_access_token") : null;
+    const response = await fetch(`${API_BASE}/admin/templates/${encode(templateUid)}/preview`, {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: formData,
+    });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok)
-      throw new HttpError(
-        body.message || `Upload failed (${response.status})`,
-        response.status,
-        body,
-      );
+    if (!response.ok) {
+      throw new HttpError(body.message || `Upload failed (${response.status})`, response.status, body);
+    }
     return { data: withId(body.template, templateUid) };
   },
 };

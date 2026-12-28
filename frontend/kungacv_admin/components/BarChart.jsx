@@ -1,26 +1,30 @@
+import "chart.js/auto";
 import { Bar } from "react-chartjs-2";
 
 export const BarChart = ({ chartData }) => {
   const options = {
-    plugins: {
-      title: {
-        display: true,
-        text: chartData.title,
-      },
-      legend: {
-        display: false,
-      },
-    },
-    datasets: {
-      bar: {
-        barPercentage: 0.5, // Adjust the width of the bars
-        categoryPercentage: 0.7, // Adjust the width of the bars relative to the available space
-      },
-    },
     responsive: true,
+    maintainAspectRatio: false,
+    animation: false,
+    font: { family: "'Nunito', sans-serif" },
+    plugins: {
+      legend: { display: false },
+      tooltip: { mode: "index", intersect: false },
+    },
+    scales: {
+      x: {
+        grid: { display: false },
+        ticks: { maxTicksLimit: 10, maxRotation: 0, color: "#4B5563", font: { family: "'Nunito', sans-serif" } },
+      },
+      y: {
+        beginAtZero: true,
+        grid: { color: "#7B8494" },
+        ticks: { precision: 0, color: "#4B5563", font: { family: "'Nunito', sans-serif" } },
+      },
+    },
   };
   return (
-    <div className="chart-container">
+    <div style={{ height: 320, minWidth: 0, position: "relative" }}>
       <Bar data={chartData} options={options} />
     </div>
   );

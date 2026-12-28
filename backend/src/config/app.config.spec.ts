@@ -1,45 +1,59 @@
 import {
   PLACEHOLDER_JWT_SECRET,
-  buildMongoUri,
+  isFirebaseConfigured,
   validateEnvironment,
 } from '../../config/app.config';
 
 describe('validateEnvironment', () => {
   const valid = {
-    MONGO_URI: 'mongodb://localhost:27017',
-    MONGO_DB_NAME: 'kungacv',
     JWT_SECRET: 'a'.repeat(40),
+    FIREBASE_PROJECT_ID: 'gen-lang-client-0860311931',
+    FIREBASE_DATABASE_ID:
+      'ai-studio-android-kungacvv-9a00b0bf-7293-46bf-9698-bb6e88fff89c',
+    GCP_WORKLOAD_IDENTITY_PROVIDER:
+      'projects/790579161243/locations/global/workloadIdentityPools/render/providers/render',
   };
 
-  it('accepts complete development configuration', () => {
+  it('accepts complete configuration with Render workload identity federation', () => {
     expect(validateEnvironment(valid)).toBe(valid);
   });
 
-  it('accepts Atlas-generated MongoDB variable names', () => {
-    expect(
-      validateEnvironment({
-        MONGODB_URI: valid.MONGO_URI,
-        MONGO_DB_NAME: valid.MONGO_DB_NAME,
-        JWT_SECRET: valid.JWT_SECRET,
+  it('accepts service-account JSON for local development', () => {
+    const env = {
+      ...valid,
+      GCP_WORKLOAD_IDENTITY_PROVIDER: undefined,
+      FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        project_id: 'gen-lang-client-0860311931',
+        client_email: 'firebase-admin@example.test',
+        private_key: 'private-key',
       }),
-    ).toBeTruthy();
+    };
+
+    expect(validateEnvironment(env)).toBe(env);
   });
 
-  it('adds the database name before Atlas query parameters', () => {
+  it('recognizes Render Application Default Credentials as configured', () => {
     expect(
-      buildMongoUri(
-        'mongodb+srv://user:password@cluster.mongodb.net/?appName=kungacv',
-        'kungacv',
-      ),
-    ).toBe(
-      'mongodb+srv://user:password@cluster.mongodb.net/kungacv?appName=kungacv',
-    );
+      isFirebaseConfigured({
+        useApplicationDefaultCredentials: true,
+      }),
+    ).toBe(true);
   });
 
-  it('rejects missing required configuration', () => {
-    expect(() => validateEnvironment({ ...valid, JWT_SECRET: '' })).toThrow(
-      'JWT_SECRET',
-    );
+  it('rejects missing required Firebase configuration', () => {
+    expect(() =>
+      validateEnvironment({ ...valid, FIREBASE_DATABASE_ID: '' }),
+    ).toThrow('FIREBASE_DATABASE_ID');
+  });
+
+  it('rejects missing Firebase credentials', () => {
+    expect(() =>
+      validateEnvironment({
+        JWT_SECRET: valid.JWT_SECRET,
+        FIREBASE_PROJECT_ID: valid.FIREBASE_PROJECT_ID,
+        FIREBASE_DATABASE_ID: valid.FIREBASE_DATABASE_ID,
+      }),
+    ).toThrow('Missing Firebase credentials');
   });
 
   it('rejects the placeholder secret in production', () => {

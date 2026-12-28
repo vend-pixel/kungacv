@@ -13,7 +13,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
-import { TemplateAccess } from '../schemas/template.schema';
+import { TemplateAccess } from '../template.constants';
 
 export class CreateTemplateDto {
   @IsString()
