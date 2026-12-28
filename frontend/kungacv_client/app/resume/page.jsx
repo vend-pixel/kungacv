@@ -28,6 +28,8 @@ const ResumeMain = () => {
     const [filter, setFilter] = useState("all");
     const [notice, setNotice] = useState("");
     const importRef = useRef(null);
+    const dispatch = useDispatch();
+    const [importFile, setImportFile] = useState(null);
 
     const loadResumes = async () => {
         if (!token) {
@@ -95,7 +97,8 @@ const ResumeMain = () => {
     const handleImport = (event) => {
         const file = event.target.files?.[0];
         if (!file) return;
-        setNotice(`${file.name} is ready to import. Content extraction will keep your formatting choices in the next step.`);
+        setNotice("");
+        setImportFile(file);
         event.target.value = "";
     };
     const handleImportApply = ({ fileName, content, parsed }) => {
