@@ -2,12 +2,12 @@
 import { JwtModule } from '@nestjs/jwt';
 import { Module } from '@nestjs/common';
 import { PassportModule } from '@nestjs/passport';
-import { MongooseModule } from '@nestjs/mongoose';
+
 import { ConfigModule, ConfigService } from '@nestjs/config';
 
 // INNER IMPORTS
 import { PurchaseService } from './services/purchase.service';
-import { Purchase, PurchaseSchema } from './schema/purchase.schema';
+
 import { PurchaseController } from './controllers/purchase.controller';
 
 @Module({
@@ -23,10 +23,6 @@ import { PurchaseController } from './controllers/purchase.controller';
       },
       inject: [ConfigService],
     }),
-
-    MongooseModule.forFeature([
-      { name: Purchase.name, schema: PurchaseSchema },
-    ]),
   ],
   providers: [PurchaseService],
   controllers: [PurchaseController],

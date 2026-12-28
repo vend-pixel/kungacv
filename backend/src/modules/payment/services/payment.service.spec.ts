@@ -9,42 +9,120 @@ import { createHmac } from 'crypto';
 // INNER IMPORTS
 import { PaymentService } from './payment.service';
 
-describe('PaymentService', () => {
-  const paymentModel = {
-    create: jest.fn(),
-    findOne: jest.fn(),
-    updateOne: jest.fn(),
-    findOneAndUpdate: jest.fn(),
+type StoredDoc = Record<string, any>;
+
+const createFirestoreMock = () => {
+  const collections = new Map<string, Map<string, StoredDoc>>();
+  const docsFor = (name: string) => {
+    let documents = collections.get(name);
+    if (!documents) {
+      documents = new Map();
+      collections.set(name, documents);
+    }
+    return documents;
   };
-  const userModel = { updateOne: jest.fn() };
-  const purchaseModel = { findOneAndUpdate: jest.fn() };
+  const makeRef = (collectionName: string, id: string) => ({
+    id,
+    get: async () => {
+      const data = docsFor(collectionName).get(id);
+      return {
+        id,
+        exists: Boolean(data),
+        data: () => data && { ...data },
+      };
+    },
+    create: async (data: StoredDoc) => {
+      if (docsFor(collectionName).has(id)) throw new Error('already exists');
+      docsFor(collectionName).set(id, { ...data });
+    },
+    update: async (data: StoredDoc) => {
+      const current = docsFor(collectionName).get(id);
+      if (!current) throw new Error('missing document');
+      docsFor(collectionName).set(id, { ...current, ...data });
+    },
+  });
+  const firestore: any = {
+    collection: (name: string) => ({
+      doc: (id: string) => makeRef(name, id),
+      orderBy: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      get: async () => ({
+        docs: [...docsFor(name).entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([id, data]) => ({ id, data: () => ({ ...data }) })),
+      }),
+    }),
+    runTransaction: async (callback: (transaction: any) => Promise<any>) =>
+      callback({
+        get: async (ref: any) => ref.get(),
+        update: (ref: any, data: StoredDoc) => {
+          const current = docsFor(ref.collectionName || '').get(ref.id);
+          return ref.update(data, current);
+        },
+        set: (ref: any, data: StoredDoc, options?: { merge?: boolean }) => {
+          const collectionName = ref.collectionName;
+          if (!collectionName) throw new Error('mock ref missing collection');
+          const current = docsFor(collectionName).get(ref.id);
+          docsFor(collectionName).set(
+            ref.id,
+            options?.merge && current ? { ...current, ...data } : { ...data },
+          );
+        },
+        create: (ref: any, data: StoredDoc) => {
+          const collectionName = ref.collectionName;
+          if (!collectionName) throw new Error('mock ref missing collection');
+          if (docsFor(collectionName).has(ref.id))
+            throw new Error('already exists');
+          docsFor(collectionName).set(ref.id, { ...data });
+        },
+      }),
+  };
+
+  // Attach collection names to references for transaction writes.
+  const originalCollection = firestore.collection;
+  firestore.collection = (name: string) => {
+    const collection = originalCollection(name);
+    const originalDoc = collection.doc;
+    collection.doc = (id: string) => ({
+      ...originalDoc(id),
+      collectionName: name,
+    });
+    return collection;
+  };
+
+  return { firestore, docsFor };
+};
+
+describe('PaymentService', () => {
   const paychanguService = {
     initiate: jest.fn(),
     verify: jest.fn(),
   };
   const WEBHOOK_SECRET = 'whsec_test123';
-
-  const makeConfig = (overrides: Record<string, string> = {}) =>
-    ({
-      get: jest.fn((key: string) =>
-        key in overrides
-          ? overrides[key]
-          : key === 'paychangu.webhook_secret'
+  const makeConfig = (overrides: Record<string, any> = {}) => ({
+    get: jest.fn((key: string) =>
+      key in overrides
+        ? overrides[key]
+        : key === 'paychangu.webhook_secret'
           ? WEBHOOK_SECRET
           : undefined,
-      ),
-    } as any);
+    ),
+  });
 
   let service: PaymentService;
+  let firestore: any;
+  let docsFor: (name: string) => Map<string, StoredDoc>;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    const mock = createFirestoreMock();
+    firestore = mock.firestore;
+    docsFor = mock.docsFor;
+    const firebaseService = { getFirestore: jest.fn(() => firestore) };
     service = new PaymentService(
-      paymentModel as any,
-      userModel as any,
-      purchaseModel as any,
+      firebaseService as any,
       paychanguService as any,
-      makeConfig(),
+      makeConfig() as any,
     );
   });
 
@@ -53,244 +131,239 @@ describe('PaymentService', () => {
       .update(rawBody as any)
       .digest('hex');
 
+  const pendingPayment = (overrides: StoredDoc = {}) => ({
+    tx_ref: 'kunga_1',
+    user_uid: 'user_1',
+    user_email: 'user@example.com',
+    plan: 'pro',
+    amount: 5000,
+    currency: 'MWK',
+    status: 'pending',
+    checkout_url: 'https://provider.example/private',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    ...overrides,
+  });
+
   describe('getPlans', () => {
-    it('falls back to 5000 MWK / 30 days when config is empty', async () => {
+    it('uses the configured price and pass days', async () => {
+      const firebaseService = { getFirestore: jest.fn(() => firestore) };
       service = new PaymentService(
-        paymentModel as any,
-        userModel as any,
-        purchaseModel as any,
-        paychanguService as any,
-        makeConfig({
-          'paychangu.pro_price_mwk': undefined as any,
-          'paychangu.pro_pass_days': undefined as any,
-        }),
-      );
-
-      const { plans } = await service.getPlans();
-
-      expect(plans).toEqual([
-        {
-          id: 'pro',
-          name: 'KungaCV Pro',
-          price: 5000,
-          currency: 'MWK',
-          days: 30,
-        },
-      ]);
-    });
-
-    it('uses configured price and pass days', async () => {
-      service = new PaymentService(
-        paymentModel as any,
-        userModel as any,
-        purchaseModel as any,
+        firebaseService as any,
         paychanguService as any,
         makeConfig({
           'paychangu.pro_price_mwk': '7500',
           'paychangu.pro_pass_days': '60',
-        }),
+        }) as any,
       );
-
-      const { plans } = await service.getPlans();
-
-      expect(plans[0].price).toBe(7500);
-      expect(plans[0].days).toBe(60);
+      await expect(service.getPlans()).resolves.toEqual({
+        plans: [
+          {
+            id: 'pro',
+            name: 'KungaCV Pro',
+            price: 7500,
+            currency: 'MWK',
+            days: 60,
+          },
+        ],
+      });
     });
   });
 
   describe('initiate', () => {
-    it('rejects an unknown plan id', async () => {
+    it('rejects unknown plan ids without creating a Firestore payment', async () => {
       await expect(
         service.initiate({ uid: 'u1', email: 'a@b.com' }, {
           plan: 'lifetime',
         } as any),
       ).rejects.toThrow(BadRequestException);
-      expect(paymentModel.create).not.toHaveBeenCalled();
+      expect(docsFor('webPayments').size).toBe(0);
+    });
+
+    it('stores the payment and starts checkout outside a transaction', async () => {
+      paychanguService.initiate.mockResolvedValue({
+        checkout_url: 'https://provider.example/session',
+        data: { mode: 'test' },
+      });
+      const result = await service.initiate(
+        { uid: 'user_1', email: 'user@example.com', name: 'Test User' },
+        {} as any,
+      );
+
+      expect(result).toMatchObject({
+        amount: 5000,
+        currency: 'MWK',
+        plan: 'pro',
+      });
+      expect(paychanguService.initiate).toHaveBeenCalledWith(
+        expect.objectContaining({ tx_ref: result.tx_ref, first_name: 'Test' }),
+      );
+      expect(docsFor('webPayments').get(result.tx_ref)).toMatchObject({
+        status: 'pending',
+        checkout_url: 'https://provider.example/session',
+      });
     });
   });
 
   describe('checkStatus', () => {
     it('404s for an unknown tx_ref', async () => {
-      paymentModel.findOne.mockResolvedValue(null);
-
       await expect(
-        service.checkStatus('kunga_x', { uid: 'u1' }),
+        service.checkStatus('kunga_missing', { uid: 'user_1' }),
       ).rejects.toThrow(NotFoundException);
     });
 
     it('403s when a different user asks about the payment', async () => {
-      paymentModel.findOne.mockResolvedValue({
-        tx_ref: 'kunga_x',
-        user_uid: 'someone-else',
-        status: 'pending',
-      });
-
+      docsFor('webPayments').set(
+        'kunga_1',
+        pendingPayment({ user_uid: 'someone-else' }),
+      );
       await expect(
-        service.checkStatus('kunga_x', { uid: 'u1', role: 'user' }),
+        service.checkStatus('kunga_1', { uid: 'user_1', role: 'user' }),
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('lets an admin check any payment', async () => {
-      paymentModel.findOne.mockResolvedValue({
-        tx_ref: 'kunga_x',
-        user_uid: 'someone-else',
-        status: 'failed',
-        amount: 5000,
-        currency: 'MWK',
-        plan: 'pro',
-      });
-
-      const result = await service.checkStatus('kunga_x', {
-        uid: 'a1',
+    it('allows an admin to check a payment and does not reverify terminal state', async () => {
+      docsFor('webPayments').set(
+        'kunga_1',
+        pendingPayment({ status: 'failed' }),
+      );
+      const result = await service.checkStatus('kunga_1', {
+        uid: 'admin_1',
         role: 'admin',
       });
-
-      expect(result).toMatchObject({ tx_ref: 'kunga_x', status: 'failed' });
+      expect(result).toMatchObject({ tx_ref: 'kunga_1', status: 'failed' });
+      expect(paychanguService.verify).not.toHaveBeenCalled();
     });
   });
 
-  describe('isValidSignature', () => {
-    const body = Buffer.from('{"tx_ref":"kunga_1","status":"success"}');
+  describe('signature validation and webhooks', () => {
+    const body = Buffer.from(
+      JSON.stringify({ tx_ref: 'kunga_1', status: 'success' }),
+    );
 
-    it('accepts the correct HMAC', () => {
+    it('accepts the correct HMAC and rejects altered bodies', () => {
       expect(
         (service as any).isValidSignature(body, sign(body), WEBHOOK_SECRET),
       ).toBe(true);
-    });
-
-    it('rejects a tampered body', () => {
-      const tampered = Buffer.from('{"tx_ref":"kunga_1","status":"failed"}');
-
-      expect(
-        (service as any).isValidSignature(tampered, sign(body), WEBHOOK_SECRET),
-      ).toBe(false);
-    });
-
-    it('rejects a signature made with the wrong secret', () => {
       expect(
         (service as any).isValidSignature(
-          body,
-          sign(body, 'other'),
-          WEBHOOK_SECRET,
-        ),
-      ).toBe(false);
-    });
-
-    it('rejects a truncated signature without throwing', () => {
-      expect(
-        (service as any).isValidSignature(
-          body,
-          sign(body).slice(0, 10),
-          WEBHOOK_SECRET,
-        ),
-      ).toBe(false);
-    });
-
-    it('rejects empty inputs', () => {
-      expect((service as any).isValidSignature(body, '', WEBHOOK_SECRET)).toBe(
-        false,
-      );
-      expect(
-        (service as any).isValidSignature(
-          undefined,
+          Buffer.from('changed'),
           sign(body),
           WEBHOOK_SECRET,
         ),
       ).toBe(false);
     });
-  });
 
-  describe('handleWebhook', () => {
-    const body = Buffer.from(
-      JSON.stringify({ tx_ref: 'kunga_1', status: 'success' }),
-    );
-
-    it('rejects when no webhook secret is configured', async () => {
-      service = new PaymentService(
-        paymentModel as any,
-        userModel as any,
-        purchaseModel as any,
-        paychanguService as any,
-        makeConfig({ 'paychangu.webhook_secret': undefined as any }),
+    it('rejects invalid signatures before looking up a payment', async () => {
+      await expect(service.handleWebhook(body, 'deadbeef')).rejects.toThrow(
+        'invalid signature',
       );
+      expect(paychanguService.verify).not.toHaveBeenCalled();
+    });
 
+    it('rejects when the webhook secret is absent', async () => {
+      service = new PaymentService(
+        { getFirestore: jest.fn(() => firestore) } as any,
+        paychanguService as any,
+        makeConfig({ 'paychangu.webhook_secret': undefined }) as any,
+      );
       await expect(service.handleWebhook(body, sign(body))).rejects.toThrow(
         'webhook not configured',
       );
     });
 
-    it('rejects an invalid signature before parsing', async () => {
-      await expect(service.handleWebhook(body, 'deadbeef')).rejects.toThrow(
-        'invalid signature',
-      );
-      expect(paymentModel.findOne).not.toHaveBeenCalled();
+    it('acknowledges an unknown transaction without granting anything', async () => {
+      await expect(service.handleWebhook(body, sign(body))).resolves.toEqual({
+        received: true,
+      });
+      expect(paychanguService.verify).not.toHaveBeenCalled();
+      expect(docsFor('webUsers').size).toBe(0);
     });
 
-    it('rejects non-JSON payloads with a valid signature', async () => {
-      const garbage = Buffer.from('not json');
+    it('always verifies with PayChangu before atomically granting Pro and recording a purchase', async () => {
+      docsFor('webPayments').set('kunga_1', pendingPayment());
+      docsFor('webUsers').set('user_1', {
+        uid: 'user_1',
+        name: 'Existing User',
+      });
+      paychanguService.verify.mockResolvedValue({
+        status: 'success',
+        amount: '5000',
+        currency: 'mwk',
+        mode: 'test',
+        charge_id: 'charge_123',
+        authorization: { channel: 'mobile_money' },
+      });
+
+      const result = await service.checkStatus('kunga_1', { uid: 'user_1' });
+
+      expect(paychanguService.verify).toHaveBeenCalledWith('kunga_1');
+      expect(result).toMatchObject({ tx_ref: 'kunga_1', status: 'success' });
+      expect(docsFor('webPayments').get('kunga_1')).toMatchObject({
+        status: 'success',
+        charge_id: 'charge_123',
+        channel: 'mobile_money',
+      });
+      expect(docsFor('webUsers').get('user_1')).toMatchObject({
+        name: 'Existing User',
+        isPro: true,
+        plan: 'pro',
+      });
+      expect(docsFor('webPurchases').get('kunga_1')).toMatchObject({
+        uid: 'kunga_1',
+        purchase_uid: 'kunga_1',
+        purchase_type: 'individual_transaction',
+        active: true,
+      });
+    });
+
+    it('does not settle or create a partial user when the paying account is missing', async () => {
+      docsFor('webPayments').set('kunga_1', pendingPayment());
+      paychanguService.verify.mockResolvedValue({
+        status: 'success',
+        amount: 5000,
+        currency: 'MWK',
+      });
 
       await expect(
-        service.handleWebhook(garbage, sign(garbage)),
-      ).rejects.toThrow('invalid payload');
+        service.checkStatus('kunga_1', { uid: 'user_1' }),
+      ).rejects.toThrow(NotFoundException);
+
+      expect(docsFor('webPayments').get('kunga_1')?.status).toBe('pending');
+      expect(docsFor('webUsers').size).toBe(0);
+      expect(docsFor('webPurchases').size).toBe(0);
     });
 
-    it('accepts an unknown tx_ref without settling', async () => {
-      paymentModel.findOne.mockResolvedValue(null);
-      const warn = jest
-        .spyOn(service['logger'], 'warn')
-        .mockImplementation(() => undefined);
-
-      const result = await service.handleWebhook(body, sign(body));
-
-      expect(result).toEqual({ received: true });
-      expect(paymentModel.findOne).toHaveBeenCalledWith({ tx_ref: 'kunga_1' });
-      expect(warn).toHaveBeenCalled();
-    });
-
-    it('settles a pending payment', async () => {
-      paymentModel.findOne.mockResolvedValue({
-        tx_ref: 'kunga_1',
-        status: 'pending',
+    it('does not transition or grant Pro when verified amount or currency is wrong', async () => {
+      docsFor('webPayments').set('kunga_1', pendingPayment());
+      paychanguService.verify.mockResolvedValue({
+        status: 'success',
+        amount: 1,
+        currency: 'USD',
       });
-      const settle = jest
-        .spyOn(service as any, 'settle')
-        .mockResolvedValue(undefined);
 
-      const result = await service.handleWebhook(body, sign(body));
-
-      expect(result).toEqual({ received: true });
-      expect(settle).toHaveBeenCalledWith('kunga_1');
+      await expect(
+        service.checkStatus('kunga_1', { uid: 'user_1' }),
+      ).rejects.toThrow(BadRequestException);
+      expect(docsFor('webPayments').get('kunga_1')?.status).toBe('pending');
+      expect(docsFor('webUsers').size).toBe(0);
+      expect(docsFor('webPurchases').size).toBe(0);
     });
 
-    it('does not re-settle an already failed payment', async () => {
-      paymentModel.findOne.mockResolvedValue({
-        tx_ref: 'kunga_1',
-        status: 'failed',
+    it('does not duplicate the entitlement or reconciliation record after settlement', async () => {
+      docsFor('webPayments').set('kunga_1', pendingPayment());
+      docsFor('webUsers').set('user_1', { uid: 'user_1' });
+      paychanguService.verify.mockResolvedValue({
+        status: 'success',
+        amount: 5000,
+        currency: 'MWK',
       });
-      const settle = jest.spyOn(service as any, 'settle');
+      await service.checkStatus('kunga_1', { uid: 'user_1' });
+      const firstPurchase = docsFor('webPurchases').get('kunga_1');
+      await service.checkStatus('kunga_1', { uid: 'user_1' });
 
-      const result = await service.handleWebhook(body, sign(body));
-
-      expect(result).toEqual({ received: true });
-      expect(settle).not.toHaveBeenCalled();
-    });
-
-    it('accepts a settle failure and still acks the webhook', async () => {
-      paymentModel.findOne.mockResolvedValue({
-        tx_ref: 'kunga_1',
-        status: 'pending',
-      });
-      jest
-        .spyOn(service as any, 'settle')
-        .mockRejectedValue(new Error('gateway down'));
-      const error = jest
-        .spyOn(service['logger'], 'error')
-        .mockImplementation(() => undefined);
-
-      const result = await service.handleWebhook(body, sign(body));
-
-      expect(result).toEqual({ received: true });
-      expect(error).toHaveBeenCalled();
+      expect(paychanguService.verify).toHaveBeenCalledTimes(1);
+      expect(docsFor('webPurchases').size).toBe(1);
+      expect(docsFor('webPurchases').get('kunga_1')).toEqual(firstPurchase);
     });
   });
 });

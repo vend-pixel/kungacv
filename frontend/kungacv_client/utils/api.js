@@ -1,7 +1,7 @@
 // Shared client API config.
 // All client requests share the environment-driven API base.
 // The deployed KungaCV backend is used only when no environment value is set.
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "https://kungacv-backend.onrender.com";
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "https://kungacv-api.onrender.com";
 
 // Display fallbacks — the pricing page prefers the live `/payments/plans` response.
 export const PRO_PRICE_MWK = Number(process.env.NEXT_PUBLIC_PRO_PRICE_MWK) || 5000;
@@ -40,3 +40,16 @@ export const updateResume = (token, resumeUid, body) =>
 export const deleteResume = (token, resumeUid) => apiFetch(`/resumes/${resumeUid}`, { method: "DELETE" }, token);
 
 export const duplicateResume = (token, resumeUid) => apiFetch(`/resumes/${resumeUid}/duplicate`, { method: "POST" }, token).then((d) => d.resume);
+
+export const exportResume = async (token, content, isPro = false) => {
+    const response = await fetch(`${API_BASE}/resumes/export`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ content, isPro }),
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data?.message || `export failed (${response.status})`);
+    }
+    return response.blob();
+};

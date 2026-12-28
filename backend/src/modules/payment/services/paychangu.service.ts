@@ -8,6 +8,10 @@ import {
 import { ConfigService } from '@nestjs/config';
 
 const PAYCHANGU_API = 'https://api.paychangu.com';
+const GATEWAY_TIMEOUT_MS = 10_000;
+
+const errorStack = (error: unknown): string | undefined =>
+  error instanceof Error ? error.stack : undefined;
 
 export interface VerifyResult {
   tx_ref?: string;
@@ -42,10 +46,12 @@ export class PayChanguService {
   // POST https://api.paychangu.com/payment — returns { checkout_url, data }.
   async initiate(payload: Record<string, unknown>): Promise<any> {
     this.assertConfigured();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
 
-    const res: any = await (globalThis as any).fetch(
-      `${PAYCHANGU_API}/payment`,
-      {
+    let res: any;
+    try {
+      res = await (globalThis as any).fetch(`${PAYCHANGU_API}/payment`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -53,13 +59,31 @@ export class PayChanguService {
           Authorization: `Bearer ${this.secretKey}`,
         },
         body: JSON.stringify(payload),
-      },
-    );
+        signal: controller.signal,
+      });
+    } catch (err) {
+      this.logger.error(
+        JSON.stringify({
+          event: 'paychangu_request_failed',
+          operation: 'initiate',
+        }),
+        errorStack(err),
+      );
+      throw new BadGatewayException('payment gateway unavailable');
+    } finally {
+      clearTimeout(timeout);
+    }
 
     const json = await res.json().catch(() => null);
 
     if (!res.ok || json?.status !== 'success') {
-      this.logger.error(`initiate failed: ${JSON.stringify(json)}`);
+      this.logger.error(
+        JSON.stringify({
+          event: 'paychangu_response_failed',
+          operation: 'initiate',
+          statusCode: res.status,
+        }),
+      );
       throw new BadGatewayException('could not start payment with gateway');
     }
 
@@ -70,6 +94,8 @@ export class PayChanguService {
   // mandated by PayChangu before granting (research-paychangu.md).
   async verify(txRef: string): Promise<VerifyResult | null> {
     this.assertConfigured();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
 
     try {
       const res: any = await (globalThis as any).fetch(
@@ -79,6 +105,7 @@ export class PayChanguService {
             Accept: 'application/json',
             Authorization: `Bearer ${this.secretKey}`,
           },
+          signal: controller.signal,
         },
       );
 
@@ -86,15 +113,29 @@ export class PayChanguService {
 
       if (!res.ok || !json?.data) {
         this.logger.warn(
-          `verify ${txRef}: ${res.status} ${JSON.stringify(json)}`,
+          JSON.stringify({
+            event: 'paychangu_response_failed',
+            operation: 'verify',
+            statusCode: res.status,
+            txRef,
+          }),
         );
         return null;
       }
 
       return json.data;
     } catch (err) {
-      this.logger.error(`verify ${txRef} failed: ${String(err)}`);
+      this.logger.error(
+        JSON.stringify({
+          event: 'paychangu_request_failed',
+          operation: 'verify',
+          txRef,
+        }),
+        errorStack(err),
+      );
       return null;
+    } finally {
+      clearTimeout(timeout);
     }
   }
 }

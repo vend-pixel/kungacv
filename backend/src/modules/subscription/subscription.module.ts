@@ -7,11 +7,8 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 // INNER IMPORTS
 import { SubscriptionService } from './services/subscriptions.service';
 import { SubscriptionController } from './controllers/subscriptions.controller';
-import { MongooseModule } from '@nestjs/mongoose';
-import {
-  Subscription,
-  SubscriptionSchema,
-} from './schemas/subscriptions.schema';
+import { AdminPricingController } from './controllers/admin-pricing.controller';
+import { AuthGuard } from 'src/shared/guards/auth.guard';
 
 @Module({
   imports: [
@@ -26,11 +23,8 @@ import {
       },
       inject: [ConfigService],
     }),
-    MongooseModule.forFeature([
-      { name: Subscription.name, schema: SubscriptionSchema },
-    ]),
   ],
-  controllers: [SubscriptionController],
-  providers: [SubscriptionService],
+  controllers: [SubscriptionController, AdminPricingController],
+  providers: [SubscriptionService, AuthGuard],
 })
 export class SubscriptionModule {}

@@ -1,10 +1,11 @@
 // THIRD PARTY IMPORTS
 import { Module } from '@nestjs/common';
-import { MongooseModule } from '@nestjs/mongoose';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { APP_GUARD } from '@nestjs/core';
+
+import { ConfigModule } from '@nestjs/config';
 
 // INNER IMPORTS
-import appConfig from 'config/app.config';
+import appConfig, { validateEnvironment } from 'config/app.config';
 import { UserModule } from './modules/user/user.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { AdminModule } from './modules/admin/admin.module';
@@ -13,24 +14,21 @@ import { PurchaseModule } from './modules/purchase/purchase.module';
 import { PaymentModule } from './modules/payment/payment.module';
 import { ResumeModule } from './modules/resume/resume.module';
 import { HealthController } from './health.controller';
+import { RateLimitGuard } from './shared/guards/rate-limit.guard';
+import { MediaModule } from './modules/media/media.module';
+import { TemplateModule } from './modules/template/template.module';
+import { FirebaseModule } from './modules/firebase/firebase.module';
 
 @Module({
   controllers: [HealthController],
+  providers: [{ provide: APP_GUARD, useClass: RateLimitGuard }],
   imports: [
-    ConfigModule.forRoot({ load: [appConfig], isGlobal: true }),
-    MongooseModule.forRootAsync({
-      imports: [ConfigModule], // Import the ConfigModule
-      useFactory: async (configService: ConfigService) => {
-        return {
-          uri: `${configService.get('mongo_db.url')}/${configService.get(
-            'mongo_db.db_name',
-          )}`,
-          useNewUrlParser: true,
-          useUnifiedTopology: true,
-        };
-      },
-      inject: [ConfigService],
+    ConfigModule.forRoot({
+      load: [appConfig],
+      isGlobal: true,
+      validate: validateEnvironment,
     }),
+
     UserModule,
     AuthModule,
     AdminModule,
@@ -38,6 +36,9 @@ import { HealthController } from './health.controller';
     PurchaseModule,
     PaymentModule,
     ResumeModule,
+    MediaModule,
+    TemplateModule,
+    FirebaseModule,
   ],
 })
 export class AppModule {}
